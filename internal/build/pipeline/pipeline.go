@@ -24,7 +24,11 @@ import (
 	"github.com/mrcyjanek/ftuna/internal/store/s3store"
 )
 
-func All(ctx context.Context, store *s3store.Store, version string, rebuildFailed bool) error {
+// All builds every recipe for one Sailfish OS version.
+// aarch64 is built and published for every recipe before armv7hl and i486.
+// arches limits this run to those architectures. An empty list builds every
+// architecture the recipes list, aarch64 first.
+func All(ctx context.Context, store *s3store.Store, version string, rebuildFailed bool, arches []string) error {
 	recipesRoot, err := recipe.Root()
 	if err != nil {
 		return err
@@ -50,10 +54,12 @@ func All(ctx context.Context, store *s3store.Store, version string, rebuildFaile
 		return err
 	}
 	wasFailure := map[string]bool{}
+	failedArches := map[string][]string{}
 	if rebuildFailed {
 		for _, entry := range prev.Recipes {
 			if entry.State == stateFailed || entry.State == stateSkipped {
 				wasFailure[entry.ID] = true
+				failedArches[entry.ID] = append([]string{}, entry.FailedArches...)
 			}
 		}
 	}
@@ -74,13 +80,21 @@ func All(ctx context.Context, store *s3store.Store, version string, rebuildFaile
 		return err
 	}
 	removed := Removed(recipes, man)
-	arches := withSource(unionArches(recipes))
-	ready, err := RepoReady(version, arches, exists)
+	if err := knownArchList(arches); err != nil {
+		return err
+	}
+	waves := buildWaves(unionArches(recipes), arches)
+	var runList []string
+	for _, wave := range waves {
+		runList = append(runList, wave...)
+	}
+	runArches := withSource(runList)
+	ready, err := RepoReady(version, runArches, exists)
 	if err != nil {
 		return err
 	}
 	rewrite := map[string]bool{}
-	for _, arch := range arches {
+	for _, arch := range runArches {
 		body, ok, err := store.GetIfExists(ctx, ArchPrefix(version, arch)+"repodata/repomd.xml")
 		if err != nil {
 			return err
@@ -108,18 +122,40 @@ func All(ctx context.Context, store *s3store.Store, version string, rebuildFaile
 		return err
 	}
 	if !keyOK {
-		for _, arch := range arches {
+		for _, arch := range runArches {
 			rewrite[arch] = true
 		}
 		ready = false
 	}
-	if len(build) == 0 && len(removed) == 0 && ready {
+	// A recipe is forced when its inputs changed but the published RPMs still
+	// match this commit. A retry of a failure that did not record which
+	// architecture failed rebuilds every architecture. Either one has to
+	// stamp the architectures it did not build yet, or the next run would
+	// treat the old RPMs as current.
+	forceFresh := map[string]bool{}
+	for _, r := range build {
+		if wasFailure[r.ID] {
+			continue
+		}
+		need, err := NeedsBuild(r, man, version, false, exists)
+		if err != nil {
+			return err
+		}
+		if !need {
+			forceFresh[r.ID] = true
+		}
+	}
+	workLeft, err := runHasWork(build, waves, man, version, exists, forceFresh, wasFailure, failedArches)
+	if err != nil {
+		return err
+	}
+	if !workLeft && len(removed) == 0 && ready {
 		log.Printf("already built %s", version)
 		return publishOSSInfo(ctx, store, recipesRoot, version, recipes, man)
 	}
 	oldArches := manifestArches(man)
 	before := map[string]map[string]bool{}
-	for _, arch := range oldArches {
+	for _, arch := range runArches {
 		before[arch] = archFiles(man, arch)
 	}
 	work, err := os.MkdirTemp("", "ftuna-build-")
@@ -141,76 +177,138 @@ func All(ctx context.Context, store *s3store.Store, version string, rebuildFaile
 	for _, r := range build {
 		buildSet[r.ID] = true
 	}
-	// current recipes are already published. A dependency that fails, or that
-	// this run did not build, leaves its dependents unbuilt instead of letting
-	// them fail while installing a package that is not in the repo yet.
-	published := map[string]bool{}
-	for _, entry := range doc.Recipes {
-		if entry.State == stateCurrent {
-			published[entry.ID] = true
-		}
-	}
-	for _, r := range ordered {
-		if !buildSet[r.ID] {
+	builtArches := map[string]map[string]bool{}
+	for _, wave := range waves {
+		if len(wave) == 0 {
 			continue
 		}
-		i := index[r.ID]
-		if dep := unmetDependency(r, published); dep != "" {
-			noteFailure(&doc, i, fmt.Errorf("dependency %s is not built", dep), "")
+		log.Printf("build %s", strings.Join(wave, ","))
+		// A dependency counts as published for this wave once its RPMs for
+		// these architectures are available. A failure in an earlier wave
+		// does not publish it, so dependents wait.
+		published := map[string]bool{}
+		for _, entry := range doc.Recipes {
+			if entry.State == stateCurrent {
+				published[entry.ID] = true
+			}
+		}
+		for _, r := range ordered {
+			if !buildSet[r.ID] {
+				continue
+			}
+			mode := modeMissing
+			failed := []string(nil)
+			if forceFresh[r.ID] {
+				mode = modeForce
+			} else if wasFailure[r.ID] {
+				mode = modeRetry
+				failed = failedArches[r.ID]
+			}
+			targets, err := waveTargets(r, wave, man, version, exists, mode, failed, sameStrings(wave, leadWave(waves, r.Arches)))
+			if err != nil {
+				return err
+			}
+			i := index[r.ID]
+			if len(targets) == 0 {
+				published[r.ID] = true
+				continue
+			}
+			if dep := unmetDependency(r, published); dep != "" {
+				noteFailure(&doc, i, fmt.Errorf("dependency %s is not built", dep), "", targets)
+				if err := putStatus(ctx, store, version, &doc); err != nil {
+					return err
+				}
+				continue
+			}
+			doc.Recipes[i].State = stateBuilding
 			if err := putStatus(ctx, store, version, &doc); err != nil {
 				return err
 			}
-			continue
-		}
-		doc.Recipes[i].State = stateBuilding
-		if err := putStatus(ctx, store, version, &doc); err != nil {
-			return err
-		}
-		info, buildLog, err := buildAndQuery(ctx, r, version, work)
-		if err != nil {
-			noteFailure(&doc, i, err, buildLog)
-			if err := putStatus(ctx, store, version, &doc); err != nil {
+			info, buildLog, err := buildAndQuery(ctx, r, version, work, targets)
+			if err != nil {
+				noteFailure(&doc, i, err, buildLog, targets)
+				if err := putStatus(ctx, store, version, &doc); err != nil {
+					return err
+				}
+				continue
+			}
+			placed, err := placeBuilt(filepath.Join(work, "rpms"), info, r.ID, targets, repoRoot)
+			if err != nil {
+				noteFailure(&doc, i, err, buildLog, targets)
+				if err := putStatus(ctx, store, version, &doc); err != nil {
+					return err
+				}
+				continue
+			}
+			// Stamp architectures this pass did not build when the published
+			// recipe is no longer the one we want. Otherwise a new aarch64
+			// commit would leave armv7hl looking current.
+			prevBuild := man.Recipes[r.ID]
+			stamp := forceFresh[r.ID] || (wasFailure[r.ID] && len(failedArches[r.ID]) == 0)
+			if prevBuild.Commit != r.Commit || !sameStrings(prevBuild.Repos, r.Repos) {
+				stamp = true
+			}
+			setRecipe(&man, r, placed, openArches(r, placed, builtArches[r.ID], stamp))
+			if builtArches[r.ID] == nil {
+				builtArches[r.ID] = map[string]bool{}
+			}
+			for arch := range placed {
+				builtArches[r.ID][arch] = true
+			}
+			for arch, rpms := range placed {
+				if local[arch] == nil {
+					local[arch] = map[string]string{}
+				}
+				for _, rpm := range rpms {
+					href := filepath.ToSlash(rpm.File)
+					local[arch][href] = filepath.Join(repoRoot, arch, filepath.FromSlash(href))
+				}
+			}
+			noteWave(&doc, i, r, placed, targets, manifestComplete(r, man))
+			published[r.ID] = true
+			log.Printf("publish %s %s", r.ID, strings.Join(targets, ","))
+			if err := publishSnapshot(ctx, store, entity, version, work, recipesRoot, recipes, &man, before, local, rewrite, runArches, &doc); err != nil {
 				return err
 			}
-			continue
-		}
-		placed, err := placeBuilt(filepath.Join(work, "rpms"), info, r.ID, r.Arches, repoRoot)
-		if err != nil {
-			noteFailure(&doc, i, err, buildLog)
-			if err := putStatus(ctx, store, version, &doc); err != nil {
-				return err
-			}
-			continue
-		}
-		setRecipe(&man, r, placed)
-		for arch, rpms := range placed {
-			if local[arch] == nil {
-				local[arch] = map[string]string{}
-			}
-			for _, rpm := range rpms {
-				href := filepath.ToSlash(rpm.File)
-				local[arch][href] = filepath.Join(repoRoot, arch, filepath.FromSlash(href))
-			}
-		}
-		noteBuilt(&doc, i, r, placed)
-		published[r.ID] = true
-		log.Printf("publish %s", r.ID)
-		if err := publishSnapshot(ctx, store, entity, version, work, recipesRoot, recipes, &man, before, local, rewrite, arches, &doc); err != nil {
-			return err
 		}
 	}
 	for _, name := range removed {
-		delete(man.Recipes, name)
+		// A run that asks for every architecture drops the recipe. A run
+		// limited to some architectures only drops those, so the next run
+		// can still delete the RPMs it publishes.
+		if len(arches) == 0 {
+			delete(man.Recipes, name)
+			continue
+		}
+		rb, ok := man.Recipes[name]
+		if !ok {
+			continue
+		}
+		for _, arch := range runArches {
+			delete(rb.Arches, arch)
+		}
+		if len(rb.Arches) == 0 {
+			delete(man.Recipes, name)
+		} else {
+			man.Recipes[name] = rb
+		}
 	}
-	if err := publishSnapshot(ctx, store, entity, version, work, recipesRoot, recipes, &man, before, local, rewrite, arches, &doc); err != nil {
+	if err := publishSnapshot(ctx, store, entity, version, work, recipesRoot, recipes, &man, before, local, rewrite, runArches, &doc); err != nil {
 		return err
 	}
-	keep := map[string]bool{}
-	for _, arch := range arches {
-		keep[arch] = true
+	scope := map[string]bool{}
+	for _, arch := range runArches {
+		scope[arch] = true
+	}
+	full := map[string]bool{}
+	for _, arch := range withSource(unionArches(recipes)) {
+		full[arch] = true
 	}
 	for _, arch := range oldArches {
-		if keep[arch] {
+		if full[arch] {
+			continue
+		}
+		if !scope[arch] && len(arches) != 0 {
 			continue
 		}
 		if err := deletePrefix(ctx, store, ArchPrefix(version, arch)); err != nil {
@@ -218,6 +316,29 @@ func All(ctx context.Context, store *s3store.Store, version string, rebuildFaile
 		}
 	}
 	return nil
+}
+
+func runHasWork(build []recipe.Recipe, waves [][]string, man Manifest, version string, exists func(string) (bool, error), forceFresh, retry map[string]bool, failedArches map[string][]string) (bool, error) {
+	for _, r := range build {
+		mode := modeMissing
+		var failed []string
+		if forceFresh[r.ID] {
+			mode = modeForce
+		} else if retry[r.ID] {
+			mode = modeRetry
+			failed = failedArches[r.ID]
+		}
+		for _, wave := range waves {
+			targets, err := waveTargets(r, wave, man, version, exists, mode, failed, sameStrings(wave, leadWave(waves, r.Arches)))
+			if err != nil {
+				return false, err
+			}
+			if len(targets) > 0 {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // publishSnapshot writes the arches that changed, the signing key when its
@@ -310,7 +431,7 @@ func One(ctx context.Context, version, yamlPath, id string) error {
 	}
 	defer os.RemoveAll(work)
 	repoRoot := filepath.Join(work, "repo")
-	info, _, err := buildAndQuery(ctx, r, version, work)
+	info, _, err := buildAndQuery(ctx, r, version, work, r.Arches)
 	if err != nil {
 		return fmt.Errorf("%s: %w", r.ID, err)
 	}
@@ -348,7 +469,7 @@ func One(ctx context.Context, version, yamlPath, id string) error {
 	return nil
 }
 
-func buildAndQuery(ctx context.Context, r recipe.Recipe, version, work string) ([]deps.RPM, string, error) {
+func buildAndQuery(ctx context.Context, r recipe.Recipe, version, work string, arches []string) ([]deps.RPM, string, error) {
 	// Basename becomes the sfosbuild image name. A shared "src" would let the next
 	// recipe rebuild that image and drop libraries compiled by image hooks.
 	// The tree stays in the cache; Prepare resets it instead of cloning again.
@@ -373,11 +494,11 @@ func buildAndQuery(ctx context.Context, r recipe.Recipe, version, work string) (
 		return nil, "", err
 	}
 	if r.Network {
-		log.Printf("sfosbuild --network --source --stamp %s %s %s %s", version, recipe.ArchArg(r.Arches), r.ID, r.Path)
+		log.Printf("sfosbuild --network --source --stamp %s %s %s %s", version, recipe.ArchArg(arches), r.ID, r.Path)
 	} else {
-		log.Printf("sfosbuild --source --stamp %s %s %s %s", version, recipe.ArchArg(r.Arches), r.ID, r.Path)
+		log.Printf("sfosbuild --source --stamp %s %s %s %s", version, recipe.ArchArg(arches), r.ID, r.Path)
 	}
-	buildLog, err := sfosbuild.Run(ctx, version, recipe.ArchArg(r.Arches), src, out, r.Path, r.Commit, r.Network)
+	buildLog, err := sfosbuild.Run(ctx, version, recipe.ArchArg(arches), src, out, r.Path, r.Commit, r.Network)
 	if err != nil {
 		return nil, buildLog, err
 	}
@@ -444,26 +565,60 @@ func putManifest(ctx context.Context, store *s3store.Store, version string, man 
 	return err
 }
 
-func setRecipe(man *Manifest, r recipe.Recipe, byArch map[string][]deps.RPM) {
+// setRecipe merges the architectures this pass built. open lists
+// architectures whose previously published RPMs must not count as current;
+// their commit is set to stale. A new recipe commit leaves older
+// architectures stamped with the commit they were built from.
+func setRecipe(man *Manifest, r recipe.Recipe, byArch map[string][]deps.RPM, open []string) {
 	if man.Recipes == nil {
 		man.Recipes = map[string]RecipeBuild{}
 	}
+	prev := man.Recipes[r.ID]
 	rb := RecipeBuild{Commit: r.Commit, Repos: append([]string{}, r.Repos...), Arches: map[string]ArchBuild{}}
-	record := func(arch string) {
+	for arch, ab := range prev.Arches {
+		rb.Arches[arch] = ab
+	}
+	if len(open) > 0 {
+		openSet := map[string]bool{}
+		for _, arch := range open {
+			openSet[arch] = true
+		}
+		for arch, ab := range rb.Arches {
+			if _, replaced := byArch[arch]; replaced || !openSet[arch] {
+				continue
+			}
+			ab.Commit = staleCommit
+			rb.Arches[arch] = ab
+		}
+	} else if prev.Commit != "" && prev.Commit != r.Commit {
+		for arch, ab := range rb.Arches {
+			if _, replaced := byArch[arch]; replaced {
+				continue
+			}
+			if ab.Commit == "" || ab.Commit == prev.Commit {
+				ab.Commit = prev.Commit
+				rb.Arches[arch] = ab
+			}
+		}
+	}
+	for _, arch := range archNames(byArch) {
 		var recs []RPMRec
 		for _, rpm := range byArch[arch] {
 			recs = append(recs, fromDeps(rpm))
 		}
 		sort.Slice(recs, func(i, j int) bool { return recs[i].File < recs[j].File })
-		rb.Arches[arch] = ArchBuild{RPMs: recs}
-	}
-	for _, arch := range r.Arches {
-		record(arch)
-	}
-	if len(byArch["src"]) > 0 {
-		record("src")
+		rb.Arches[arch] = ArchBuild{Commit: r.Commit, RPMs: recs}
 	}
 	man.Recipes[r.ID] = rb
+}
+
+func archNames(byArch map[string][]deps.RPM) []string {
+	out := make([]string, 0, len(byArch))
+	for arch := range byArch {
+		out = append(out, arch)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func archFiles(man Manifest, arch string) map[string]bool {

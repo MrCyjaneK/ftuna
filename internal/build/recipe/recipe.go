@@ -427,6 +427,12 @@ func Updated(repoRoot, yamlPath string) (time.Time, error) {
 	return st.ModTime(), nil
 }
 
+// SelectArches parses a comma-separated architecture list.
+// "all" means aarch64, armv7hl, and i486, in that order.
+func SelectArches(s string) ([]string, error) {
+	return parseArches(s)
+}
+
 func parseArches(s string) ([]string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" || s == "all" {

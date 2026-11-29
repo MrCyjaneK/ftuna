@@ -71,8 +71,11 @@ type StatusRecipe struct {
 	State       string   `json:"state"`
 	// Error, Log, and FailedAt are kept for failed and skipped recipes.
 	// Skipped means the fingerprint still matches a failure from an earlier run.
+	// FailedArches is the architectures that failed. An empty list on a
+	// failure recorded before per-arch builds means every architecture.
 	Error           string              `json:"error,omitempty"`
 	FailedAt        string              `json:"failed_at,omitempty"`
+	FailedArches    []string            `json:"failed_arches,omitempty"`
 	Log             string              `json:"log,omitempty"`
 	RPMs            map[string][]RPMRec `json:"rpms,omitempty"`
 	PublishedCommit string              `json:"published_commit,omitempty"`
@@ -291,12 +294,14 @@ func prepareStatus(recipes []recipe.Recipe, man Manifest, prev Status, version s
 				entry.Error = old.Error
 				entry.Log = old.Log
 				entry.FailedAt = old.FailedAt
+				entry.FailedArches = append([]string{}, old.FailedArches...)
 				applyPublished(&entry, man)
 				doc.Recipes = append(doc.Recipes, entry)
 				continue
 			}
 			applyPublished(&entry, man)
 			entry.State = statePending
+			entry.FailedArches = append([]string{}, old.FailedArches...)
 			doc.Recipes = append(doc.Recipes, entry)
 			build = append(build, r)
 			continue
@@ -384,21 +389,43 @@ func rpmsFromPlaced(placed map[string][]deps.RPM) map[string][]RPMRec {
 	return out
 }
 
-func noteFailure(doc *Status, i int, err error, buildLog string) {
+func noteFailure(doc *Status, i int, err error, buildLog string, arches []string) {
 	log.Printf("fail %s: %v", doc.Recipes[i].ID, err)
 	doc.Recipes[i].State = stateFailed
 	doc.Recipes[i].Error = err.Error()
 	doc.Recipes[i].Log = strings.ToValidUTF8(buildLog, "\uFFFD")
 	doc.Recipes[i].FailedAt = time.Now().UTC().Format(time.RFC3339)
+	doc.Recipes[i].FailedArches = mergeArchList(doc.Recipes[i].FailedArches, arches)
 }
 
-func noteBuilt(doc *Status, i int, r recipe.Recipe, placed map[string][]deps.RPM) {
-	doc.Recipes[i].State = stateBuilt
-	doc.Recipes[i].Error = ""
-	doc.Recipes[i].Log = ""
-	doc.Recipes[i].FailedAt = ""
+// noteWave records one architecture pass. The recipe is built when every
+// architecture is in the manifest. A pass that leaves another architecture
+// behind stays pending, and an earlier failure stays failed.
+func noteWave(doc *Status, i int, r recipe.Recipe, placed map[string][]deps.RPM, built []string, done bool) {
+	doc.Recipes[i].FailedArches = dropArchList(doc.Recipes[i].FailedArches, built)
+	switch {
+	case done && len(doc.Recipes[i].FailedArches) == 0:
+		doc.Recipes[i].State = stateBuilt
+		doc.Recipes[i].Error = ""
+		doc.Recipes[i].Log = ""
+		doc.Recipes[i].FailedAt = ""
+	case len(doc.Recipes[i].FailedArches) > 0:
+		doc.Recipes[i].State = stateFailed
+	default:
+		doc.Recipes[i].State = statePending
+		doc.Recipes[i].Error = ""
+		doc.Recipes[i].Log = ""
+		doc.Recipes[i].FailedAt = ""
+	}
 	doc.Recipes[i].PublishedCommit = r.Commit
-	doc.Recipes[i].RPMs = rpmsFromPlaced(placed)
+	merged := doc.Recipes[i].RPMs
+	if merged == nil {
+		merged = map[string][]RPMRec{}
+	}
+	for arch, recs := range rpmsFromPlaced(placed) {
+		merged[arch] = recs
+	}
+	doc.Recipes[i].RPMs = merged
 }
 
 func summarize(recipes []StatusRecipe) StatusSummary {

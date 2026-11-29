@@ -183,12 +183,23 @@ func runBuild(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(rest) == 1 && rest[0] == "all" {
+	if len(rest) > 0 && rest[0] == "all" {
+		if len(rest) > 2 {
+			usage(os.Stderr)
+			return fmt.Errorf("usage: ftuna %s all [arches]", version)
+		}
+		var only []string
+		if len(rest) == 2 {
+			only, err = recipe.SelectArches(rest[1])
+			if err != nil {
+				return err
+			}
+		}
 		store, err := openStore(true)
 		if err != nil {
 			return err
 		}
-		return pipeline.All(ctx, store, version, force || rebuildFailed)
+		return pipeline.All(ctx, store, version, force || rebuildFailed, only)
 	}
 	if rebuildFailed {
 		return fmt.Errorf("--rebuild-failed does not apply")
@@ -316,7 +327,7 @@ func splitArgs(args []string, allowAll, allowRebuildFailed bool) (force, all, re
 
 func usage(w io.Writer) {
 	fmt.Fprintf(w, `Usage:
-  ftuna <sfos-version> all [--rebuild-failed]
+  ftuna <sfos-version> all [arches] [--rebuild-failed]
   ftuna <sfos-version> <yaml> <name>
   ftuna gc
   ftuna openrepos users [--force]
@@ -329,11 +340,16 @@ func usage(w io.Writer) {
   ftuna scratch publish <dir> <name>
 
 all       Build every recipe for that Sailfish OS version and publish
-          repo/ftuna-oss/<version>/<arch>/. Recipes already stored for
-          the same commit are not built again. A recipe whose status.json
-          entry is failed or skipped stays that way until its inputs
-          change. --rebuild-failed builds those recipes again. --force
-          does the same.
+          repo/ftuna-oss/<version>/<arch>/. aarch64 is built and published
+          for every recipe before armv7hl and i486. arches is aarch64,
+          armv7hl, i486, or a comma-separated list such as armv7hl,i486.
+          Without arches, every architecture is built, aarch64 first.
+          Recipes already stored for the same commit are not built again.
+          A recipe whose status.json entry is failed or skipped stays that
+          way until its inputs change. --rebuild-failed builds those
+          recipes again. --force does the same. An architecture that
+          already succeeded is left in place when another architecture
+          of that recipe is the one being rebuilt.
 <yaml> <name>
           Build the recipe at <yaml> and publish the RPMs it produced at
           scratchpad-repo.ftuna.eu/<account>/<name>/. <yaml> is a path to

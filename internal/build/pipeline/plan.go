@@ -35,7 +35,11 @@ type RPMRec struct {
 }
 
 type ArchBuild struct {
-	RPMs []RPMRec `json:"rpms"`
+	// Commit is the recipe commit these RPMs were built from.
+	// An empty commit is a manifest written before per-arch builds.
+	// "stale" marks an architecture that a later run still has to build.
+	Commit string   `json:"commit,omitempty"`
+	RPMs   []RPMRec `json:"rpms"`
 }
 
 type RecipeBuild struct {
@@ -69,44 +73,48 @@ func NeedsBuild(r recipe.Recipe, man Manifest, version string, force bool, exist
 		return true, nil
 	}
 	rb, ok := man.Recipes[r.ID]
-	if !ok || rb.Commit != r.Commit || !sameStrings(rb.Repos, r.Repos) {
+	if !ok {
 		return true, nil
 	}
-	for _, arch := range r.Arches {
-		ab, ok := rb.Arches[arch]
-		if !ok || len(ab.RPMs) == 0 {
-			return true, nil
-		}
-		for _, rpm := range ab.RPMs {
-			if !strings.HasPrefix(rpm.File, r.ID+"/") {
-				return true, nil
-			}
-			ok, err := exists(ArchPrefix(version, arch) + rpm.File)
-			if err != nil {
-				return false, err
-			}
-			if !ok {
-				return true, nil
-			}
-		}
-	}
-	src := rb.Arches["src"]
-	if len(src.RPMs) == 0 {
-		return true, nil
-	}
-	for _, rpm := range src.RPMs {
-		if !strings.HasPrefix(rpm.File, r.ID+"/") || !strings.HasSuffix(rpm.File, ".src.rpm") {
-			return true, nil
-		}
-		ok, err := exists(ArchPrefix(version, "src") + rpm.File)
+	for _, arch := range append(append([]string{}, r.Arches...), "src") {
+		fresh, err := archFresh(r, rb, arch, version, exists)
 		if err != nil {
 			return false, err
 		}
-		if !ok {
+		if !fresh {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// archFresh reports whether this architecture was published for the recipe's
+// current commit and its RPMs are still stored. A commit of "stale", or a
+// commit from an older recipe revision, has to be built again.
+func archFresh(r recipe.Recipe, rb RecipeBuild, arch, version string, exists func(string) (bool, error)) (bool, error) {
+	if rb.Commit != r.Commit || !sameStrings(rb.Repos, r.Repos) {
+		return false, nil
+	}
+	ab, ok := rb.Arches[arch]
+	if !ok || len(ab.RPMs) == 0 {
+		return false, nil
+	}
+	if ab.Commit != "" && ab.Commit != r.Commit {
+		return false, nil
+	}
+	for _, rpm := range ab.RPMs {
+		if !strings.HasPrefix(rpm.File, r.ID+"/") {
+			return false, nil
+		}
+		if arch == "src" && !strings.HasSuffix(rpm.File, ".src.rpm") {
+			return false, nil
+		}
+		ok, err := exists(ArchPrefix(version, arch) + rpm.File)
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // PhoneReadableMetadata reports whether Sailfish libsolv can index this repomd.
