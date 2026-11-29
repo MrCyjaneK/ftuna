@@ -556,4 +556,66 @@ func TestPrepareStatusKeepsSkippedError(t *testing.T) {
 	if doc.Recipes[0].State != stateSkipped || doc.Recipes[0].Error != "patch failed" || doc.Recipes[0].FailedAt != "2026-02-03T04:05:06Z" {
 		t.Fatalf("reason was not retained: %+v", doc.Recipes[0])
 	}
+	if doc.Recipes[0].ArchState["aarch64"] != stateSkipped {
+		t.Fatalf("arch state %v", doc.Recipes[0].ArchState)
+	}
+}
+
+func TestArchStateFollowsTheManifest(t *testing.T) {
+	r := testRecipe(t)
+	entry := statusEntry(r, "fp")
+	entry.State = statePending
+	rb := RecipeBuild{
+		Commit: r.Commit,
+		Arches: map[string]ArchBuild{
+			"aarch64": {Commit: r.Commit, RPMs: []RPMRec{{File: r.ID + "/a.rpm", Name: "a"}}},
+			"armv7hl": {Commit: staleCommit, RPMs: []RPMRec{{File: r.ID + "/a.rpm", Name: "a"}}},
+		},
+	}
+	setArchStates(&entry, rb, nil, nil)
+	if entry.ArchState["aarch64"] != stateCurrent || entry.ArchState["armv7hl"] != statePending || entry.ArchState["i486"] != statePending {
+		t.Fatalf("pending %v", entry.ArchState)
+	}
+
+	entry.State = stateBuilding
+	entry.FailedArches = []string{"aarch64"}
+	setArchStates(&entry, rb, []string{"i486"}, nil)
+	if entry.ArchState["aarch64"] != stateFailed || entry.ArchState["armv7hl"] != statePending || entry.ArchState["i486"] != stateBuilding {
+		t.Fatalf("building %v", entry.ArchState)
+	}
+
+	entry.State = statePending
+	entry.FailedArches = []string{"i486"}
+	setArchStates(&entry, rb, nil, []string{"armv7hl"})
+	if entry.ArchState["aarch64"] != stateCurrent || entry.ArchState["armv7hl"] != stateBuilt || entry.ArchState["i486"] != statePending {
+		t.Fatalf("wave %v", entry.ArchState)
+	}
+
+	entry.State = stateCurrent
+	setArchStates(&entry, RecipeBuild{}, nil, nil)
+	for _, arch := range r.Arches {
+		if entry.ArchState[arch] != stateCurrent {
+			t.Fatalf("current %v", entry.ArchState)
+		}
+	}
+}
+
+func TestNoteWaveRecordsBuiltArch(t *testing.T) {
+	r := testRecipe(t)
+	doc := Status{Recipes: []StatusRecipe{statusEntry(r, "fp")}}
+	doc.Recipes[0].State = statePending
+	rb := RecipeBuild{
+		Commit: r.Commit,
+		Arches: map[string]ArchBuild{
+			"aarch64": {Commit: r.Commit, RPMs: []RPMRec{{File: r.ID + "/a.rpm", Name: "a"}}},
+		},
+	}
+	noteWave(&doc, 0, r, nil, []string{"aarch64"}, false, rb)
+	got := doc.Recipes[0]
+	if got.State != statePending {
+		t.Fatalf("state %s", got.State)
+	}
+	if got.ArchState["aarch64"] != stateBuilt || got.ArchState["armv7hl"] != statePending || got.ArchState["i486"] != statePending {
+		t.Fatalf("%v", got.ArchState)
+	}
 }

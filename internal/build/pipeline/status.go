@@ -55,20 +55,21 @@ type StatusSummary struct {
 }
 
 type StatusRecipe struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	URL         string   `json:"url"`
-	Path        string   `json:"path"`
-	Commit      string   `json:"commit"`
-	Arches      []string `json:"arches"`
-	Repos       []string `json:"repos,omitempty"`
-	Depends     []string `json:"depends,omitempty"`
-	Description string   `json:"description"`
-	Icon        string   `json:"icon,omitempty"`
-	Screenshots []string `json:"screenshots,omitempty"`
-	AI          string   `json:"ai"`
-	Fingerprint string   `json:"fingerprint"`
-	State       string   `json:"state"`
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	URL         string            `json:"url"`
+	Path        string            `json:"path"`
+	Commit      string            `json:"commit"`
+	Arches      []string          `json:"arches"`
+	Repos       []string          `json:"repos,omitempty"`
+	Depends     []string          `json:"depends,omitempty"`
+	Description string            `json:"description"`
+	Icon        string            `json:"icon,omitempty"`
+	Screenshots []string          `json:"screenshots,omitempty"`
+	AI          string            `json:"ai"`
+	Fingerprint string            `json:"fingerprint"`
+	State       string            `json:"state"`
+	ArchState   map[string]string `json:"arch_state,omitempty"`
 	// Error, Log, and FailedAt are kept for failed and skipped recipes.
 	// Skipped means the fingerprint still matches a failure from an earlier run.
 	// FailedArches is the architectures that failed. An empty list on a
@@ -296,13 +297,13 @@ func prepareStatus(recipes []recipe.Recipe, man Manifest, prev Status, version s
 				entry.FailedAt = old.FailedAt
 				entry.FailedArches = append([]string{}, old.FailedArches...)
 				applyPublished(&entry, man)
-				doc.Recipes = append(doc.Recipes, entry)
+				finishEntry(&doc, entry, man)
 				continue
 			}
 			applyPublished(&entry, man)
 			entry.State = statePending
 			entry.FailedArches = append([]string{}, old.FailedArches...)
-			doc.Recipes = append(doc.Recipes, entry)
+			finishEntry(&doc, entry, man)
 			build = append(build, r)
 			continue
 		}
@@ -321,11 +322,11 @@ func prepareStatus(recipes []recipe.Recipe, man Manifest, prev Status, version s
 		applyPublished(&entry, man)
 		if !need {
 			entry.State = stateCurrent
-			doc.Recipes = append(doc.Recipes, entry)
+			finishEntry(&doc, entry, man)
 			continue
 		}
 		entry.State = statePending
-		doc.Recipes = append(doc.Recipes, entry)
+		finishEntry(&doc, entry, man)
 		build = append(build, r)
 	}
 	doc.Summary = summarize(doc.Recipes)
@@ -389,19 +390,20 @@ func rpmsFromPlaced(placed map[string][]deps.RPM) map[string][]RPMRec {
 	return out
 }
 
-func noteFailure(doc *Status, i int, err error, buildLog string, arches []string) {
+func noteFailure(doc *Status, i int, err error, buildLog string, arches []string, rb RecipeBuild) {
 	log.Printf("fail %s: %v", doc.Recipes[i].ID, err)
 	doc.Recipes[i].State = stateFailed
 	doc.Recipes[i].Error = err.Error()
 	doc.Recipes[i].Log = strings.ToValidUTF8(buildLog, "\uFFFD")
 	doc.Recipes[i].FailedAt = time.Now().UTC().Format(time.RFC3339)
 	doc.Recipes[i].FailedArches = mergeArchList(doc.Recipes[i].FailedArches, arches)
+	setArchStates(&doc.Recipes[i], rb, nil, nil)
 }
 
 // noteWave records one architecture pass. The recipe is built when every
 // architecture is in the manifest. A pass that leaves another architecture
 // behind stays pending, and an earlier failure stays failed.
-func noteWave(doc *Status, i int, r recipe.Recipe, placed map[string][]deps.RPM, built []string, done bool) {
+func noteWave(doc *Status, i int, r recipe.Recipe, placed map[string][]deps.RPM, built []string, done bool, rb RecipeBuild) {
 	doc.Recipes[i].FailedArches = dropArchList(doc.Recipes[i].FailedArches, built)
 	switch {
 	case done && len(doc.Recipes[i].FailedArches) == 0:
@@ -426,6 +428,78 @@ func noteWave(doc *Status, i int, r recipe.Recipe, placed map[string][]deps.RPM,
 		merged[arch] = recs
 	}
 	doc.Recipes[i].RPMs = merged
+	setArchStates(&doc.Recipes[i], rb, nil, built)
+}
+
+func finishEntry(doc *Status, entry StatusRecipe, man Manifest) {
+	setArchStates(&entry, recipeBuild(man, entry.ID), nil, nil)
+	doc.Recipes = append(doc.Recipes, entry)
+}
+
+func recipeBuild(man Manifest, id string) RecipeBuild {
+	if man.Recipes == nil {
+		return RecipeBuild{}
+	}
+	return man.Recipes[id]
+}
+
+func setArchStates(entry *StatusRecipe, rb RecipeBuild, building, justBuilt []string) {
+	if len(entry.Arches) == 0 {
+		entry.ArchState = nil
+		return
+	}
+	buildingSet := archSet(building)
+	builtSet := archSet(justBuilt)
+	failedSet := archSet(entry.FailedArches)
+	everyArch := len(entry.FailedArches) == 0 && (entry.State == stateFailed || entry.State == stateSkipped)
+	out := make(map[string]string, len(entry.Arches))
+	for _, arch := range entry.Arches {
+		if arch == "" {
+			continue
+		}
+		switch {
+		case buildingSet[arch]:
+			out[arch] = stateBuilding
+		case builtSet[arch]:
+			out[arch] = stateBuilt
+		case entry.State == stateSkipped && (everyArch || failedSet[arch]):
+			out[arch] = stateSkipped
+		case (entry.State == stateFailed || entry.State == stateBuilding) && (failedSet[arch] || everyArch):
+			out[arch] = stateFailed
+		case entry.State == stateBuilt:
+			out[arch] = stateBuilt
+		case entry.State == stateCurrent || archRecorded(entry, rb, arch):
+			out[arch] = stateCurrent
+		default:
+			out[arch] = statePending
+		}
+	}
+	if len(out) == 0 {
+		entry.ArchState = nil
+		return
+	}
+	entry.ArchState = out
+}
+
+func archSet(arches []string) map[string]bool {
+	out := map[string]bool{}
+	for _, arch := range arches {
+		if arch != "" {
+			out[arch] = true
+		}
+	}
+	return out
+}
+
+func archRecorded(entry *StatusRecipe, rb RecipeBuild, arch string) bool {
+	if entry.Commit == "" || rb.Commit != entry.Commit || !sameStrings(rb.Repos, entry.Repos) {
+		return false
+	}
+	ab, ok := rb.Arches[arch]
+	if !ok || len(ab.RPMs) == 0 {
+		return false
+	}
+	return ab.Commit == "" || ab.Commit == entry.Commit
 }
 
 func summarize(recipes []StatusRecipe) StatusSummary {

@@ -214,19 +214,20 @@ func All(ctx context.Context, store *s3store.Store, version string, rebuildFaile
 				continue
 			}
 			if dep := unmetDependency(r, published); dep != "" {
-				noteFailure(&doc, i, fmt.Errorf("dependency %s is not built", dep), "", targets)
+				noteFailure(&doc, i, fmt.Errorf("dependency %s is not built", dep), "", targets, man.Recipes[r.ID])
 				if err := putStatus(ctx, store, version, &doc); err != nil {
 					return err
 				}
 				continue
 			}
 			doc.Recipes[i].State = stateBuilding
+			setArchStates(&doc.Recipes[i], man.Recipes[r.ID], targets, nil)
 			if err := putStatus(ctx, store, version, &doc); err != nil {
 				return err
 			}
 			info, buildLog, err := buildAndQuery(ctx, r, version, work, targets)
 			if err != nil {
-				noteFailure(&doc, i, err, buildLog, targets)
+				noteFailure(&doc, i, err, buildLog, targets, man.Recipes[r.ID])
 				if err := putStatus(ctx, store, version, &doc); err != nil {
 					return err
 				}
@@ -234,7 +235,7 @@ func All(ctx context.Context, store *s3store.Store, version string, rebuildFaile
 			}
 			placed, err := placeBuilt(filepath.Join(work, "rpms"), info, r.ID, targets, repoRoot)
 			if err != nil {
-				noteFailure(&doc, i, err, buildLog, targets)
+				noteFailure(&doc, i, err, buildLog, targets, man.Recipes[r.ID])
 				if err := putStatus(ctx, store, version, &doc); err != nil {
 					return err
 				}
@@ -264,7 +265,7 @@ func All(ctx context.Context, store *s3store.Store, version string, rebuildFaile
 					local[arch][href] = filepath.Join(repoRoot, arch, filepath.FromSlash(href))
 				}
 			}
-			noteWave(&doc, i, r, placed, targets, manifestComplete(r, man))
+			noteWave(&doc, i, r, placed, targets, manifestComplete(r, man), man.Recipes[r.ID])
 			published[r.ID] = true
 			log.Printf("publish %s %s", r.ID, strings.Join(targets, ","))
 			if err := publishSnapshot(ctx, store, entity, version, work, recipesRoot, recipes, &man, before, local, rewrite, runArches, &doc); err != nil {
