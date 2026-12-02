@@ -173,24 +173,28 @@ func dropArchList(have, drop []string) []string {
 }
 
 // manifestComplete reports whether every architecture and the source RPM
-// were recorded for this commit. It does not ask S3, because the upload
-// follows the manifest update.
-func manifestComplete(r recipe.Recipe, man Manifest) bool {
+// were recorded for this commit and the current patches and overlay checksum.
+// It does not ask S3, because the upload follows the manifest update.
+func manifestComplete(r recipe.Recipe, man Manifest) (bool, error) {
+	sum, err := InputSum(r)
+	if err != nil {
+		return false, err
+	}
 	rb, ok := man.Recipes[r.ID]
-	if !ok || rb.Commit != r.Commit || !sameStrings(rb.Repos, r.Repos) {
-		return false
+	if !ok || rb.Commit != r.Commit || rb.Inputs != sum || !sameStrings(rb.Repos, r.Repos) {
+		return false, nil
 	}
 	for _, arch := range append(append([]string{}, r.Arches...), "src") {
 		ab, ok := rb.Arches[arch]
 		if !ok || len(ab.RPMs) == 0 {
-			return false
+			return false, nil
 		}
 		// An empty commit is a manifest from before per-arch builds.
 		if ab.Commit != "" && ab.Commit != r.Commit {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 // openArches are published architectures this forced build has not replaced

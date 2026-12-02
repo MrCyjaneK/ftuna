@@ -29,6 +29,9 @@ import (
 // arches limits this run to those architectures. An empty list builds every
 // architecture the recipes list, aarch64 first.
 func All(ctx context.Context, store *s3store.Store, version string, rebuildFailed bool, arches []string) error {
+	if err := RequireEnabled(ctx, store, version); err != nil {
+		return err
+	}
 	recipesRoot, err := recipe.Root()
 	if err != nil {
 		return err
@@ -245,11 +248,20 @@ func All(ctx context.Context, store *s3store.Store, version string, rebuildFaile
 			// recipe is no longer the one we want. Otherwise a new aarch64
 			// commit would leave armv7hl looking current.
 			prevBuild := man.Recipes[r.ID]
+			sum, err := InputSum(r)
+			if err != nil {
+				return err
+			}
 			stamp := forceFresh[r.ID] || (wasFailure[r.ID] && len(failedArches[r.ID]) == 0)
-			if prevBuild.Commit != r.Commit || !sameStrings(prevBuild.Repos, r.Repos) {
+			// A patch or overlay edit keeps the git commit. Stamp the
+			// architectures this pass did not build, or the new checksum
+			// would make those older RPMs look current.
+			if prevBuild.Commit != r.Commit || prevBuild.Inputs != sum || !sameStrings(prevBuild.Repos, r.Repos) {
 				stamp = true
 			}
-			setRecipe(&man, r, placed, openArches(r, placed, builtArches[r.ID], stamp))
+			if err := setRecipe(&man, r, placed, openArches(r, placed, builtArches[r.ID], stamp)); err != nil {
+				return err
+			}
 			if builtArches[r.ID] == nil {
 				builtArches[r.ID] = map[string]bool{}
 			}
@@ -265,7 +277,11 @@ func All(ctx context.Context, store *s3store.Store, version string, rebuildFaile
 					local[arch][href] = filepath.Join(repoRoot, arch, filepath.FromSlash(href))
 				}
 			}
-			noteWave(&doc, i, r, placed, targets, manifestComplete(r, man), man.Recipes[r.ID])
+			done, err := manifestComplete(r, man)
+			if err != nil {
+				return err
+			}
+			noteWave(&doc, i, r, placed, targets, done, man.Recipes[r.ID])
 			published[r.ID] = true
 			log.Printf("publish %s %s", r.ID, strings.Join(targets, ","))
 			if err := publishSnapshot(ctx, store, entity, version, work, recipesRoot, recipes, &man, before, local, rewrite, runArches, &doc); err != nil {
@@ -570,12 +586,16 @@ func putManifest(ctx context.Context, store *s3store.Store, version string, man 
 // architectures whose previously published RPMs must not count as current;
 // their commit is set to stale. A new recipe commit leaves older
 // architectures stamped with the commit they were built from.
-func setRecipe(man *Manifest, r recipe.Recipe, byArch map[string][]deps.RPM, open []string) {
+func setRecipe(man *Manifest, r recipe.Recipe, byArch map[string][]deps.RPM, open []string) error {
+	sum, err := InputSum(r)
+	if err != nil {
+		return err
+	}
 	if man.Recipes == nil {
 		man.Recipes = map[string]RecipeBuild{}
 	}
 	prev := man.Recipes[r.ID]
-	rb := RecipeBuild{Commit: r.Commit, Repos: append([]string{}, r.Repos...), Arches: map[string]ArchBuild{}}
+	rb := RecipeBuild{Commit: r.Commit, Inputs: sum, Repos: append([]string{}, r.Repos...), Arches: map[string]ArchBuild{}}
 	for arch, ab := range prev.Arches {
 		rb.Arches[arch] = ab
 	}
@@ -611,6 +631,7 @@ func setRecipe(man *Manifest, r recipe.Recipe, byArch map[string][]deps.RPM, ope
 		rb.Arches[arch] = ArchBuild{Commit: r.Commit, RPMs: recs}
 	}
 	man.Recipes[r.ID] = rb
+	return nil
 }
 
 func archNames(byArch map[string][]deps.RPM) []string {

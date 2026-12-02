@@ -35,7 +35,7 @@ func testArchRecipe() recipe.Recipe {
 
 func TestWaveTargetsSkipsFreshAarch64(t *testing.T) {
 	r := testArchRecipe()
-	man := publishedManifest([]recipe.Recipe{r})
+	man := publishedManifest(t, []recipe.Recipe{r})
 	arm := man.Recipes[r.ID]
 	ab := arm.Arches["armv7hl"]
 	ab.Commit = "stale"
@@ -64,7 +64,7 @@ func TestWaveTargetsSkipsFreshAarch64(t *testing.T) {
 
 func TestWaveTargetsRetriesFailedArchOnly(t *testing.T) {
 	r := testArchRecipe()
-	man := publishedManifest([]recipe.Recipe{r})
+	man := publishedManifest(t, []recipe.Recipe{r})
 	exists := func(string) (bool, error) { return true, nil }
 	waves := buildWaves(r.Arches, nil)
 	got, err := waveTargets(r, waves[0], man, "5.1.0.11", exists, modeRetry, []string{"armv7hl", "i486"}, true)
@@ -94,7 +94,7 @@ func TestSetRecipeKeepsLaterArches(t *testing.T) {
 	r := testArchRecipe()
 	oldCommit := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	r.Commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	man := publishedManifest([]recipe.Recipe{r})
+	man := publishedManifest(t, []recipe.Recipe{r})
 	prev := man.Recipes[r.ID]
 	prev.Commit = oldCommit
 	man.Recipes[r.ID] = prev
@@ -102,7 +102,9 @@ func TestSetRecipeKeepsLaterArches(t *testing.T) {
 		"aarch64": {{File: r.ID + "/pkg.aarch64.rpm", Name: "pkg"}},
 		"src":     {{File: r.ID + "/pkg.src.rpm", Name: "pkg"}},
 	}
-	setRecipe(&man, r, placed, nil)
+	if err := setRecipe(&man, r, placed, nil); err != nil {
+		t.Fatal(err)
+	}
 	got := man.Recipes[r.ID]
 	if got.Commit != r.Commit {
 		t.Fatalf("commit %s", got.Commit)
@@ -116,19 +118,25 @@ func TestSetRecipeKeepsLaterArches(t *testing.T) {
 	if got.Arches["i486"].Commit != oldCommit {
 		t.Fatalf("i486 commit %s", got.Arches["i486"].Commit)
 	}
-	if manifestComplete(r, man) {
+	done, err := manifestComplete(r, man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done {
 		t.Fatal("arm and i486 still belong to the previous commit")
 	}
 }
 
 func TestSetRecipeStampsUnbuiltArches(t *testing.T) {
 	r := testArchRecipe()
-	man := publishedManifest([]recipe.Recipe{r})
+	man := publishedManifest(t, []recipe.Recipe{r})
 	placed := map[string][]deps.RPM{
 		"aarch64": {{File: r.ID + "/pkg.aarch64.rpm", Name: "pkg"}},
 		"src":     {{File: r.ID + "/pkg.src.rpm", Name: "pkg"}},
 	}
-	setRecipe(&man, r, placed, openArches(r, placed, nil, true))
+	if err := setRecipe(&man, r, placed, openArches(r, placed, nil, true)); err != nil {
+		t.Fatal(err)
+	}
 	got := man.Recipes[r.ID]
 	if got.Arches["armv7hl"].Commit != staleCommit || got.Arches["i486"].Commit != staleCommit {
 		t.Fatalf("later arches %+v %+v", got.Arches["armv7hl"], got.Arches["i486"])
@@ -149,7 +157,7 @@ func TestSetRecipeStampsUnbuiltArches(t *testing.T) {
 
 func TestNeedsBuildStaleArch(t *testing.T) {
 	r := testArchRecipe()
-	man := publishedManifest([]recipe.Recipe{r})
+	man := publishedManifest(t, []recipe.Recipe{r})
 	rb := man.Recipes[r.ID]
 	ab := rb.Arches["i486"]
 	ab.Commit = staleCommit

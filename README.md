@@ -103,9 +103,13 @@ go run ./cmd/ftuna gc
 go run ./cmd/ftuna scan <dir>
 go run ./cmd/ftuna scratch register
 go run ./cmd/ftuna scratch publish <dir> <name>
+go run ./cmd/ftuna repo disable 5.3.0.10
+go run ./cmd/ftuna repo cancel 5.3.0.10
 ```
 
-`all` publishes `repo/ftuna-oss/<version>/` after each recipe, in dependency order, writes the signing key when it changed, and skips a recipe whose commit and source RPM are already on S3. An architecture list, such as `aarch64` or `armv7hl,i486`, builds only those architectures; aarch64 is still first when both are requested. A recipe that failed is recorded in `status.json` and is not built again until its inputs change. `--rebuild-failed` builds those failed and skipped recipes again, including when the last successful publish of the same commit is still in the repo. An architecture that already succeeded is not built again when another architecture of that recipe failed. `--force` does the same. A stopped run keeps the packages already published. A single recipe takes a path to its yaml and a scratch name, and publishes the RPMs it produced, including the `.src.rpm`, to `scratchpad-repo.ftuna.eu/<account>/<name>/`. The yaml has to be inside `FTUNA_RECIPES`. Publishing that name again replaces the repo.
+`repo disable` writes `repo/ftuna-oss/<version>/disabled.json` and schedules that version for deletion 90 days later. The RPMs stay available, and the directory listing shows the date. Running it again does not move the date. `all` refuses to build a disabled version. `repo cancel` removes the schedule. The worker deletes the version after the date.
+
+`all` publishes `repo/ftuna-oss/<version>/` after each recipe, in dependency order, writes the signing key when it changed, and skips a recipe whose commit, patches, overlay, and source RPM are already on S3. A patch or overlay edit rebuilds that recipe even when the pinned git commit is unchanged. An architecture list, such as `aarch64` or `armv7hl,i486`, builds only those architectures; aarch64 is still first when both are requested. A recipe that failed is recorded in `status.json` and is not built again until its inputs change. `--rebuild-failed` builds those failed and skipped recipes again, including when the last successful publish of the same commit is still in the repo. An architecture that already succeeded is not built again when another architecture of that recipe failed. `--force` does the same. A stopped run keeps the packages already published. A single recipe takes a path to its yaml and a scratch name, and publishes the RPMs it produced, including the `.src.rpm`, to `scratchpad-repo.ftuna.eu/<account>/<name>/`. The yaml has to be inside `FTUNA_RECIPES`. Publishing that name again replaces the repo.
 
 ## Website
 

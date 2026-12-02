@@ -43,7 +43,12 @@ type ArchBuild struct {
 }
 
 type RecipeBuild struct {
-	Commit string               `json:"commit"`
+	Commit string `json:"commit"`
+	// Inputs is the checksum of the recipe's patch and overlay files.
+	// Empty means there are none. A manifest from before this field is
+	// empty too, so a recipe that has patches or an overlay, such as
+	// sailfishos/gcc, is dirty until it is built again.
+	Inputs string               `json:"inputs,omitempty"`
 	Repos  []string             `json:"repos,omitempty"`
 	Arches map[string]ArchBuild `json:"arches"`
 }
@@ -90,9 +95,14 @@ func NeedsBuild(r recipe.Recipe, man Manifest, version string, force bool, exist
 
 // archFresh reports whether this architecture was published for the recipe's
 // current commit and its RPMs are still stored. A commit of "stale", or a
-// commit from an older recipe revision, has to be built again.
+// commit from an older recipe revision, has to be built again. Patches and
+// overlay are not in the git commit, so their checksum has to match too.
 func archFresh(r recipe.Recipe, rb RecipeBuild, arch, version string, exists func(string) (bool, error)) (bool, error) {
-	if rb.Commit != r.Commit || !sameStrings(rb.Repos, r.Repos) {
+	sum, err := InputSum(r)
+	if err != nil {
+		return false, err
+	}
+	if rb.Commit != r.Commit || rb.Inputs != sum || !sameStrings(rb.Repos, r.Repos) {
 		return false, nil
 	}
 	ab, ok := rb.Arches[arch]

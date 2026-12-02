@@ -143,6 +143,57 @@ func TestFingerprintStableAndSensitive(t *testing.T) {
 	}
 }
 
+func TestInputSumPatchesAndOverlay(t *testing.T) {
+	r := testRecipe(t)
+	a, err := InputSum(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == "" {
+		t.Fatal("patches and overlay should have a checksum")
+	}
+	none, err := InputSum(recipe.Recipe{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if none != "" {
+		t.Fatalf("no patches or overlay hashed as %s", none)
+	}
+	if err := os.WriteFile(filepath.Join(r.Patches, "notes.txt"), []byte("still ignore me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	notes, err := InputSum(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if notes != a {
+		t.Fatal("files in patches/ that are not patches must not change the checksum")
+	}
+	if err := os.WriteFile(filepath.Join(r.Patches, "a.patch"), []byte("diff b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patched, err := InputSum(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if patched == a {
+		t.Fatal("patch change must change the checksum")
+	}
+	if err := os.WriteFile(filepath.Join(r.Patches, "a.patch"), []byte("diff a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.Overlay, "b.txt"), []byte("overlay2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overlay, err := InputSum(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if overlay == a {
+		t.Fatal("overlay change must change the checksum")
+	}
+}
+
 func TestPrepareStatusSkipsUnchangedFailure(t *testing.T) {
 	r := testRecipe(t)
 	fp, err := Fingerprint(r, "5.1.0.11")
@@ -228,9 +279,14 @@ func TestPrepareStatusRebuildFailedKeepsCurrent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sum, err := InputSum(r)
+	if err != nil {
+		t.Fatal(err)
+	}
 	man := Manifest{Recipes: map[string]RecipeBuild{
 		r.ID: {
 			Commit: r.Commit,
+			Inputs: sum,
 			Arches: map[string]ArchBuild{
 				"aarch64": {RPMs: []RPMRec{{File: r.ID + "/app.aarch64.rpm", Name: "app"}}},
 				"armv7hl": {RPMs: []RPMRec{{File: r.ID + "/app.armv7hl.rpm", Name: "app"}}},
@@ -285,9 +341,14 @@ func TestPrepareStatusRebuildFailedKeepsCurrent(t *testing.T) {
 
 func TestPrepareStatusCurrentSkipsBuild(t *testing.T) {
 	r := testRecipe(t)
+	sum, err := InputSum(r)
+	if err != nil {
+		t.Fatal(err)
+	}
 	man := Manifest{Recipes: map[string]RecipeBuild{
 		r.ID: {
 			Commit: r.Commit,
+			Inputs: sum,
 			Arches: map[string]ArchBuild{
 				"aarch64": {RPMs: []RPMRec{{File: r.ID + "/app.aarch64.rpm", Name: "app"}}},
 				"armv7hl": {RPMs: []RPMRec{{File: r.ID + "/app.armv7hl.rpm", Name: "app"}}},
@@ -296,9 +357,8 @@ func TestPrepareStatusCurrentSkipsBuild(t *testing.T) {
 			},
 		},
 	}}
-	doc, build, err := prepareStatus([]recipe.Recipe{r}, man, Status{}, "5.1.0.11", func(string) (bool, error) {
-		return true, nil
-	}, false)
+	exists := func(string) (bool, error) { return true, nil }
+	doc, build, err := prepareStatus([]recipe.Recipe{r}, man, Status{}, "5.1.0.11", exists, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,6 +367,31 @@ func TestPrepareStatusCurrentSkipsBuild(t *testing.T) {
 	}
 	if doc.Recipes[0].Error != "" || doc.Recipes[0].PublishedCommit != r.Commit {
 		t.Fatalf("current recipe %+v", doc.Recipes[0])
+	}
+
+	if err := os.WriteFile(filepath.Join(r.Patches, "a.patch"), []byte("diff b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	doc, build, err = prepareStatus([]recipe.Recipe{r}, man, Status{}, "5.1.0.11", exists, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(build) != 1 || doc.Recipes[0].State != statePending {
+		t.Fatalf("patch change should rebuild with the same commit, state %s build %d", doc.Recipes[0].State, len(build))
+	}
+
+	if err := os.WriteFile(filepath.Join(r.Patches, "a.patch"), []byte("diff a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.Overlay, "b.txt"), []byte("overlay2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	doc, build, err = prepareStatus([]recipe.Recipe{r}, man, Status{}, "5.1.0.11", exists, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(build) != 1 || doc.Recipes[0].State != statePending {
+		t.Fatalf("overlay change should rebuild with the same commit, state %s build %d", doc.Recipes[0].State, len(build))
 	}
 }
 
@@ -434,7 +519,7 @@ func TestGoBootstrapRebuildsDependents(t *testing.T) {
 		t.Fatalf("go 1.21 should build once go 1.19 is published, got %s", dep)
 	}
 
-	man := publishedManifest(recipes)
+	man := publishedManifest(t, recipes)
 	prev := Status{Recipes: []StatusRecipe{
 		{ID: other.ID, State: stateCurrent, Fingerprint: fps[other.ID]},
 		{ID: go18.ID, State: stateCurrent, Fingerprint: fps[go18.ID]},
@@ -511,7 +596,8 @@ func TestGoBootstrapRebuildsDependents(t *testing.T) {
 	}
 }
 
-func publishedManifest(recipes []recipe.Recipe) Manifest {
+func publishedManifest(t *testing.T, recipes []recipe.Recipe) Manifest {
+	t.Helper()
 	man := emptyManifest()
 	for _, r := range recipes {
 		arches := map[string]ArchBuild{}
@@ -525,7 +611,11 @@ func publishedManifest(recipes []recipe.Recipe) Manifest {
 			File: r.ID + "/pkg.src.rpm",
 			Name: "pkg",
 		}}}
-		man.Recipes[r.ID] = RecipeBuild{Commit: r.Commit, Arches: arches}
+		sum, err := InputSum(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		man.Recipes[r.ID] = RecipeBuild{Commit: r.Commit, Inputs: sum, Arches: arches}
 	}
 	return man
 }
@@ -563,10 +653,14 @@ func TestPrepareStatusKeepsSkippedError(t *testing.T) {
 
 func TestArchStateFollowsTheManifest(t *testing.T) {
 	r := testRecipe(t)
-	entry := statusEntry(r, "fp")
+	entry, err := statusEntry(r, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
 	entry.State = statePending
 	rb := RecipeBuild{
 		Commit: r.Commit,
+		Inputs: entry.Inputs,
 		Arches: map[string]ArchBuild{
 			"aarch64": {Commit: r.Commit, RPMs: []RPMRec{{File: r.ID + "/a.rpm", Name: "a"}}},
 			"armv7hl": {Commit: staleCommit, RPMs: []RPMRec{{File: r.ID + "/a.rpm", Name: "a"}}},
@@ -602,7 +696,11 @@ func TestArchStateFollowsTheManifest(t *testing.T) {
 
 func TestNoteWaveRecordsBuiltArch(t *testing.T) {
 	r := testRecipe(t)
-	doc := Status{Recipes: []StatusRecipe{statusEntry(r, "fp")}}
+	entry, err := statusEntry(r, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := Status{Recipes: []StatusRecipe{entry}}
 	doc.Recipes[0].State = statePending
 	rb := RecipeBuild{
 		Commit: r.Commit,

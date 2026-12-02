@@ -70,6 +70,8 @@ func run(ctx context.Context, args []string) error {
 		return runBuild(ctx, args[1:])
 	case "scratch":
 		return runScratch(ctx, args[1:])
+	case "repo":
+		return runRepo(ctx, args[1:])
 	default:
 		if args[0] == "gc" || recipe.ValidVersion(args[0]) {
 			return runBuild(ctx, args)
@@ -167,6 +169,42 @@ func runScratch(ctx context.Context, args []string) error {
 	default:
 		usage(os.Stderr)
 		return fmt.Errorf("unknown command %q", args[0])
+	}
+}
+
+func runRepo(ctx context.Context, args []string) error {
+	if len(args) != 2 || (args[0] != "disable" && args[0] != "cancel") {
+		usage(os.Stderr)
+		return fmt.Errorf("usage: ftuna repo disable|cancel <version>")
+	}
+	version := args[1]
+	if !recipe.ValidVersion(version) {
+		return fmt.Errorf("sfos version must look like 5.1.0.11, got %q", version)
+	}
+	store, err := openStore(false)
+	if err != nil {
+		return err
+	}
+	switch args[0] {
+	case "disable":
+		when, already, err := pipeline.Disable(ctx, store, version, time.Now())
+		if err != nil {
+			return err
+		}
+		day := when.UTC().Format(time.RFC3339)
+		if already {
+			fmt.Printf("%s is already scheduled for deletion on %s\n", version, day)
+		} else {
+			fmt.Printf("%s scheduled for deletion on %s\n", version, day)
+		}
+		fmt.Printf("https://repo-oss.ftuna.eu/%s/\n", version)
+		return nil
+	default:
+		if err := pipeline.CancelDisable(ctx, store, version); err != nil {
+			return err
+		}
+		fmt.Printf("cancelled deletion of %s\n", version)
+		return nil
 	}
 }
 
@@ -338,6 +376,8 @@ func usage(w io.Writer) {
   ftuna scan <dir> [chum|openrepos|oss]...
   ftuna scratch register
   ftuna scratch publish <dir> <name>
+  ftuna repo disable <version>
+  ftuna repo cancel <version>
 
 all       Build every recipe for that Sailfish OS version and publish
           repo/ftuna-oss/<version>/<arch>/. aarch64 is built and published
@@ -378,6 +418,14 @@ scratch publish <dir> <name>
           1-80 characters of a-z, 0-9, _, or -. Publishing the same name
           again replaces that repo, so a phone that added it keeps
           receiving updates.
+
+repo disable <version>
+          Schedule repo/ftuna-oss/<version>/ for deletion 90 days from now.
+          The RPMs stay available until that day. Running it again does not
+          move the date. all refuses to build that version until it is
+          cancelled.
+repo cancel <version>
+          Remove a scheduled deletion. The version can be built again.
 
 Recipes are read from FTUNA_RECIPES.
 The public repomd.xml is signed with FTUNA_OSS_GPG_PRIVATE_KEY from .env

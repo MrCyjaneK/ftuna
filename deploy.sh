@@ -28,8 +28,8 @@ publish_ratings() {
 }
 
 iter=0
-# for version in 5.1.0.11 5.2.0.22 5.3.0.10;
-for version in 5.3.0.10;
+for version in 5.2.0.22;
+# for version in 5.3.0.10;
 do
 #    echo "> ftuna $version all"
 #    $ftuna $version all

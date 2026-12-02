@@ -55,21 +55,23 @@ type StatusSummary struct {
 }
 
 type StatusRecipe struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	URL         string            `json:"url"`
-	Path        string            `json:"path"`
-	Commit      string            `json:"commit"`
-	Arches      []string          `json:"arches"`
-	Repos       []string          `json:"repos,omitempty"`
-	Depends     []string          `json:"depends,omitempty"`
-	Description string            `json:"description"`
-	Icon        string            `json:"icon,omitempty"`
-	Screenshots []string          `json:"screenshots,omitempty"`
-	AI          string            `json:"ai"`
-	Fingerprint string            `json:"fingerprint"`
-	State       string            `json:"state"`
-	ArchState   map[string]string `json:"arch_state,omitempty"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	URL         string   `json:"url"`
+	Path        string   `json:"path"`
+	Commit      string   `json:"commit"`
+	Arches      []string `json:"arches"`
+	Repos       []string `json:"repos,omitempty"`
+	Depends     []string `json:"depends,omitempty"`
+	Description string   `json:"description"`
+	Icon        string   `json:"icon,omitempty"`
+	Screenshots []string `json:"screenshots,omitempty"`
+	AI          string   `json:"ai"`
+	Fingerprint string   `json:"fingerprint"`
+	// Inputs is the patches and overlay checksum this status was planned from.
+	Inputs    string            `json:"inputs,omitempty"`
+	State     string            `json:"state"`
+	ArchState map[string]string `json:"arch_state,omitempty"`
 	// Error, Log, and FailedAt are kept for failed and skipped recipes.
 	// Skipped means the fingerprint still matches a failure from an earlier run.
 	// FailedArches is the architectures that failed. An empty list on a
@@ -116,6 +118,48 @@ func Fingerprint(r recipe.Recipe, version string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// InputSum is the checksum of this recipe's patch files and overlay files.
+// The manifest stores it beside the commit. Editing either one marks the
+// published build dirty when the pinned git hash did not change. A recipe
+// with no patch files and no overlay files hashes as empty.
+func InputSum(r recipe.Recipe) (string, error) {
+	_, patches, err := inputFiles(r.Patches, true)
+	if err != nil {
+		return "", err
+	}
+	_, overlay, err := inputFiles(r.Overlay, false)
+	if err != nil {
+		return "", err
+	}
+	if len(patches) == 0 && len(overlay) == 0 {
+		return "", nil
+	}
+	h := sha256.New()
+	if err := writeHashed(h, "patches", patches); err != nil {
+		return "", err
+	}
+	if err := writeHashed(h, "overlay", overlay); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func writeHashed(w io.Writer, name string, files []hashedFile) error {
+	if _, err := fmt.Fprintf(w, "%s\n%d\n", name, len(files)); err != nil {
+		return err
+	}
+	for _, f := range files {
+		body, err := os.ReadFile(f.abs)
+		if err != nil {
+			return err
+		}
+		if err := writePart(w, f.rel, body); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Fingerprints returns the rebuild hash for each recipe. Dependencies are
@@ -288,7 +332,10 @@ func prepareStatus(recipes []recipe.Recipe, man Manifest, prev Status, version s
 	var build []recipe.Recipe
 	for _, r := range recipes {
 		fp := fps[r.ID]
-		entry := statusEntry(r, fp)
+		entry, err := statusEntry(r, fp)
+		if err != nil {
+			return Status{}, nil, fmt.Errorf("%s: %w", r.ID, err)
+		}
 		if old, ok := prevByID[r.ID]; ok && failureUnchanged(old, fp) {
 			if !rebuildFailed {
 				entry.State = stateSkipped
@@ -311,9 +358,9 @@ func prepareStatus(recipes []recipe.Recipe, man Manifest, prev Status, version s
 		if err != nil {
 			return Status{}, nil, err
 		}
-		// The manifest only records the commit and RPM names. A spec or overlay
-		// edit keeps those the same, so compare the fingerprint recorded when
-		// this recipe was last considered.
+		// The manifest records the commit, the repos, and the patches and overlay
+		// checksum. A recipe yaml or dependency edit keeps those the same, so
+		// compare the fingerprint recorded when this recipe was last considered.
 		if !need {
 			if old, ok := prevByID[r.ID]; ok && old.Fingerprint != "" && old.Fingerprint != fp {
 				need = true
@@ -333,7 +380,11 @@ func prepareStatus(recipes []recipe.Recipe, man Manifest, prev Status, version s
 	return doc, build, nil
 }
 
-func statusEntry(r recipe.Recipe, fp string) StatusRecipe {
+func statusEntry(r recipe.Recipe, fp string) (StatusRecipe, error) {
+	inputs, err := InputSum(r)
+	if err != nil {
+		return StatusRecipe{}, err
+	}
 	return StatusRecipe{
 		ID:          r.ID,
 		Name:        r.Name,
@@ -348,7 +399,8 @@ func statusEntry(r recipe.Recipe, fp string) StatusRecipe {
 		Screenshots: append([]string{}, r.Screenshots...),
 		AI:          r.AI,
 		Fingerprint: fp,
-	}
+		Inputs:      inputs,
+	}, nil
 }
 
 func applyPublished(entry *StatusRecipe, man Manifest) {
@@ -492,7 +544,7 @@ func archSet(arches []string) map[string]bool {
 }
 
 func archRecorded(entry *StatusRecipe, rb RecipeBuild, arch string) bool {
-	if entry.Commit == "" || rb.Commit != entry.Commit || !sameStrings(rb.Repos, entry.Repos) {
+	if entry.Commit == "" || rb.Commit != entry.Commit || rb.Inputs != entry.Inputs || !sameStrings(rb.Repos, entry.Repos) {
 		return false
 	}
 	ab, ok := rb.Arches[arch]
